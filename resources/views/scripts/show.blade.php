@@ -37,10 +37,19 @@
         font-size: 14px; text-align: center; color: var(--muted);
     }
     .line .delay.set { color: var(--accent); border-color: var(--accent); }
+    .line .trimmed { font-size: 12px; font-weight: 400; color: var(--muted); white-space: nowrap; }
     @keyframes pulse { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.5); } }
     .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border); flex-shrink:0; }
     .status-dot.has { background: var(--good); }
     .hint { font-size: 13px; color: var(--muted); }
+
+    /* Phones: buttons go on their own row under the line's text */
+    @media (max-width: 600px) {
+        .line { flex-wrap: wrap; }
+        .line .speaker { width: 76px; overflow-wrap: anywhere; }
+        .line .text { min-width: 0; overflow-wrap: anywhere; }
+        .line .controls { width: 100%; justify-content: flex-end; }
+    }
 
     /* Currently-playing line during rehearsal */
     .line.now-playing {
@@ -119,6 +128,13 @@
                 <option value="10">10 sec</option>
             </select>
         </div>
+        <div>
+            <label style="margin-bottom:2px">Dead space before lines</label>
+            <select id="trimSelect">
+                <option value="1" selected>Skip it</option>
+                <option value="0">Keep it</option>
+            </select>
+        </div>
     </div>
 
     <p class="hint" id="micHint">Hit the red button on a cue line to record it. Recordings save automatically.</p>
@@ -129,7 +145,10 @@
          data-delay-tpl="{{ route('recordings.delay', ['script' => $script->id, 'lineIndex' => '__IDX__']) }}">
         @foreach($lines as $line)
             <div class="line" data-index="{{ $line['index'] }}" data-speaker="{{ $line['speaker'] }}">
-                <div class="speaker">{{ $line['speaker'] ?? '' }}</div>
+                <div class="speaker">
+                    {{ $line['speaker'] ?? '' }}
+                    <div class="trimmed" title="Dead space skipped before this line" style="display:none"></div>
+                </div>
                 <div class="text">{{ $line['text'] }}</div>
                 <div class="controls">
                     <span class="status-dot {{ isset($recordingUrls[$line['index']]) ? 'has' : '' }}"></span>
@@ -187,6 +206,7 @@
         </div>
     </div>
 
+    <script src="/js/trim.js?v={{ filemtime(public_path('js/trim.js')) }}"></script>
     <script>
         const CSRF = document.querySelector('meta[name=csrf-token]').content;
         const linesEl = document.getElementById('lines');
@@ -341,7 +361,13 @@
             }
             const data = await res.json();
             urls[idx] = data.url + '?t=' + Date.now();
+            clearTrim(row);
             markRecorded(row);
+            await prepareTrim(row, blob);
+            if (isRecording) return;   // already on to the next line; keep its hint
+            micHint.textContent = trimOn() && trims[idx]
+                ? 'Saved. Skipping ' + trims[idx].cut.toFixed(1) + 's of dead space before the line.'
+                : 'Saved.';
         }
 
         function markRecorded(row) {
@@ -351,6 +377,59 @@
             row.querySelector('.delay-wrap').style.display = '';
             updateNextUp();
         }
+
+        // ---- Dead space: skip the silence before each line ----
+        // Trimmed copies live only in this page; the saved recordings are untouched.
+        const trimSelect = document.getElementById('trimSelect');
+        const trims = {};   // line index => { cut, url } for lines with dead space
+
+        try { const v = localStorage.getItem('ll.trim'); if (v !== null) trimSelect.value = v; } catch (e) {}
+        trimSelect.addEventListener('change', () => {
+            try { localStorage.setItem('ll.trim', trimSelect.value); } catch (e) {}
+            document.querySelectorAll('.line').forEach(showTrim);
+        });
+        const trimOn = () => trimSelect.value === '1';
+
+        function showTrim(row) {
+            const trim = trimOn() && trims[row.dataset.index];
+            const label = row.querySelector('.trimmed');
+            label.textContent = trim ? '✂ ' + trim.cut.toFixed(1) + 's' : '';
+            label.style.display = trim ? '' : 'none';
+        }
+
+        function clearTrim(row) {
+            const idx = row.dataset.index;
+            if (trims[idx]) URL.revokeObjectURL(trims[idx].url);
+            delete trims[idx];
+            showTrim(row);
+        }
+
+        // Analyze one line. `blob` is the fresh recording, if we already have it.
+        async function prepareTrim(row, blob = null) {
+            const idx = row.dataset.index;
+            const url = urls[idx];
+            if (!url) return;
+            try {
+                const source = blob || await fetch(url).then(res => {
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    return res.blob();
+                });
+                const result = await LineTrim.trimAudio(await source.arrayBuffer());
+                // Re-recorded or deleted while we were working: this result is stale.
+                if (urls[idx] !== url || !result.blob) return;
+                trims[idx] = { cut: result.cut, url: URL.createObjectURL(result.blob) };
+                showTrim(row);
+            } catch (e) {
+                console.warn('Could not trim line ' + idx + '; it will play in full.', e);
+            }
+        }
+
+        // Existing recordings: work through them one at a time, top to bottom.
+        (async () => {
+            for (const row of document.querySelectorAll('.line')) {
+                if (urls[row.dataset.index] && !trims[row.dataset.index]) await prepareTrim(row);
+            }
+        })();
 
         function stopCurrentAudio() {
             if (currentAudio) { currentAudio.pause(); currentAudio = null; }
@@ -366,7 +445,7 @@
             if (!urls[idx]) return null;
             stopCurrentAudio();
             const playBtn = row.querySelector('.play');
-            const audio = new Audio(urls[idx]);
+            const audio = new Audio(trimOn() && trims[idx] ? trims[idx].url : urls[idx]);
             currentAudio = audio;
             currentPlayBtn = playBtn;
             playBtn.textContent = '■';
@@ -392,6 +471,7 @@
                 headers: { 'X-CSRF-TOKEN': CSRF, 'Accept': 'application/json' },
             });
             delete urls[idx];
+            clearTrim(row);
             delete delays[idx];
             row.querySelector('.status-dot').classList.remove('has');
             row.querySelector('.play').disabled = true;
